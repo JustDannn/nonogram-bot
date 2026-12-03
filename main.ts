@@ -4,8 +4,22 @@
 // point, then probing (try each value of a cell, propagate, keep what a contradiction or both branches agree on),
 // then a CDCL SAT search over an order encoding of the clues for whatever is left. Every budget is counted in work
 // units, never in clock time, so two runs on the same input write the same bytes.
+import { spawnSync } from 'node:child_process';
 import { chmodSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+// Run the solver in a child Node with a capped heap: V8's default lets garbage pile up to several hundred MB, close
+// to the sandbox's 512 MB, while the live data stays under about 110 MB. If the child cannot be started, solve here;
+// if it dies, the placeholders it wrote first are still well-formed answers.
+if (process.env.NONO_CHILD !== '1') {
+  const r = spawnSync(
+    process.execPath,
+    [...process.execArgv, '--max-old-space-size=160', '--max-semi-space-size=8', fileURLToPath(import.meta.url)],
+    { stdio: 'inherit', env: { ...process.env, NONO_CHILD: '1' } },
+  );
+  if (!r.error) process.exit(0);
+}
 
 const UNK = 0;
 const FIL = 1;
@@ -768,6 +782,46 @@ class Sat {
       this.wLen[lit] = j;
       this.work += n >> 1;
     }
+    this.compact();
+  }
+
+  // Move the live clauses to a fresh arena and rewrite every reference to them (watches, reasons, learnts).
+  compact(): void {
+    const old = this.arena;
+    let live = 0;
+    for (let c = 0; c < this.arenaLen; c += old[c]! + 2) if (!(old[c + 1]! & 2)) live += old[c]! + 2;
+    let size = 1 << 16;
+    while (size < live * 1.5) size *= 2;
+    const na = new Int32Array(size);
+    let d = 0;
+    for (let c = 0; c < this.arenaLen; ) {
+      const n = old[c]!;
+      if (old[c + 1]! & 2) {
+        old[c + 1] = -1;
+      } else {
+        na.set(old.subarray(c, c + n + 2), d);
+        old[c + 1] = d; // forwarding address
+        d += n + 2;
+      }
+      c += n + 2;
+    }
+    for (let lit = 0; lit < 2 * this.nVars; lit++) {
+      const ws = this.wData[lit]!;
+      const n = this.wLen[lit]!;
+      for (let i = 0; i < n; i += 2) {
+        const cr = ws[i]!;
+        ws[i] = cr < 0 ? ~old[~cr + 1]! : old[cr + 1]!;
+      }
+    }
+    for (let i = 0; i < this.trailLen; i++) {
+      const v = this.trail[i]! >> 1;
+      const r = this.reason[v]!;
+      if (r >= 0) this.reason[v] = old[r + 1]!;
+    }
+    this.learnts = this.learnts.map((c) => old[c + 1]!);
+    this.arena = na;
+    this.arenaLen = d;
+    this.work += this.arenaLen;
   }
 
   // 1: satisfiable (val holds the model), 0: unsatisfiable, -1: work limit reached.
@@ -857,20 +911,16 @@ function luby(i: number): number {
 // order encoding, so block order is binary clauses) and z(j,i) "block j covers cell i".
 function satSolve(p: Puzzle, known: Int8Array, limit: number): { grid: Int8Array | null; work: number } {
   const { w, h } = p;
-  const clauses: number[][] = [];
+  const cbuf: number[] = []; // every clause's literals, each clause ended by -1
   let nv = w * h;
   const T = -1; // constant true marker
   const F = -2; // constant false marker
   const pos = (v: number) => 2 * v;
   const negL = (l: number) => (l === T ? F : l === F ? T : l ^ 1);
   const add = (lits: number[]) => {
-    const out: number[] = [];
-    for (const l of lits) {
-      if (l === T) return;
-      if (l === F) continue;
-      out.push(l);
-    }
-    clauses.push(out);
+    for (const l of lits) if (l === T) return;
+    for (const l of lits) if (l !== F) cbuf.push(l);
+    cbuf.push(-1);
   };
   const line = (cells: number[], blocks: number[]) => {
     const n = cells.length;
@@ -941,8 +991,8 @@ function satSolve(p: Puzzle, known: Int8Array, limit: number): { grid: Int8Array
     line(cells, p.cols[c]!);
   }
   for (let i = 0; i < w * h; i++) {
-    if (known[i] === FIL) clauses.push([pos(i)]);
-    else if (known[i] === EMP) clauses.push([pos(i) ^ 1]);
+    if (known[i] === FIL) add([pos(i)]);
+    else if (known[i] === EMP) add([pos(i) ^ 1]);
   }
   const sat = new Sat();
   sat.newVars(nv);
@@ -952,7 +1002,14 @@ function satSolve(p: Puzzle, known: Int8Array, limit: number): { grid: Int8Array
   sat.heapLen = 0;
   sat.heapIdx.fill(-1);
   for (let v = 0; v < nv; v++) sat.heapInsert(v);
-  for (const cl of clauses) sat.addClause(cl);
+  const cl: number[] = [];
+  for (const l of cbuf) {
+    if (l >= 0) cl.push(l);
+    else {
+      sat.addClause(cl);
+      cl.length = 0;
+    }
+  }
   const r = sat.solve(limit);
   if (r !== 1) return { grid: null, work: sat.work };
   const g = new Int8Array(w * h);
